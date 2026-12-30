@@ -1,39 +1,187 @@
 const express = require('express');
 const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const cors = require('cors');
 const { Server } = require('socket.io');
 
+// Resolve shared secret & Laravel base URL consistently with Laravel SecurityHelper::socketSecret()
+const loadEnvValue = (envPath, key) => {
+  try {
+    if (!fs.existsSync(envPath)) return '';
+    const content = fs.readFileSync(envPath, 'utf8');
+    const regex = new RegExp(`^${key}=(.*)$`, 'm');
+    const match = content.match(regex);
+    if (!match) return '';
+    return match[1].trim().replace(/^["']|["']$/g, '');
+  } catch {
+    return '';
+  }
+};
+
+const LARAVEL_ENV_PATH = fs.existsSync('/var/www/jodiiclub/.env')
+  ? '/var/www/jodiiclub/.env'
+  : path.resolve(__dirname, '../.env');
+
+const resolveSocketSecret = () => {
+  const explicit =
+    process.env.SOCKET_INTERNAL_SECRET ||
+    loadEnvValue(LARAVEL_ENV_PATH, 'SOCKET_INTERNAL_SECRET');
+  if (explicit) return explicit;
+
+  const appKey = process.env.APP_KEY || loadEnvValue(LARAVEL_ENV_PATH, 'APP_KEY');
+  if (appKey) {
+    return crypto.createHash('sha256').update(`${appKey}|jodiiclub_socket_v1`).digest('hex');
+  }
+  return '';
+};
+
+const SOCKET_SECRET = resolveSocketSecret();
+if (!SOCKET_SECRET) {
+  console.error('[FATAL] SOCKET_INTERNAL_SECRET / APP_KEY could not be resolved.');
+  process.exit(1);
+}
+
+const LARAVEL_API_BASE =
+  process.env.LARAVEL_API_BASE ||
+  (fs.existsSync('/var/www/jodiiclub')
+    ? 'https://jodiiclub.com/api/v1'
+    : 'http://127.0.0.1/projects/irshad/jodiiclub/api/v1');
+
+const LARAVEL_END_ROOM_URL =
+  process.env.LARAVEL_END_ROOM_URL || `${LARAVEL_API_BASE}/live/end-room`;
+const LARAVEL_VERIFY_TOKEN_URL =
+  process.env.LARAVEL_VERIFY_TOKEN_URL || `${LARAVEL_API_BASE}/internal/verify-socket-token`;
+
+const ALLOWED_ORIGINS = (process.env.SOCKET_ALLOWED_ORIGINS ||
+  'https://jodiiclub.com,https://www.jodiiclub.com,http://localhost,http://127.0.0.1')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const corsOriginValidator = (origin, callback) => {
+  // Mobile apps (React Native) and server-to-server clients do not send an Origin header
+  if (!origin) return callback(null, true);
+  if (ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
+  return callback(new Error('Origin not allowed by CORS policy'), false);
+};
+
 const app = express();
-app.use(cors());
-app.use(express.json());
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+app.use(cors({ origin: corsOriginValidator, credentials: true }));
+app.use(express.json({ limit: '1mb' }));
 
 const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: {
-    origin: '*',
+    origin: corsOriginValidator,
     methods: ['GET', 'POST'],
+    credentials: true,
   },
-  maxHttpBufferSize: 1e8, // 100MB for potential high data bursts
+  maxHttpBufferSize: 2 * 1024 * 1024, // 2MB cap to prevent buffer DoS
   pingTimeout: 30000,
   pingInterval: 10000,
 });
 
-// ==================== STATE MANAGEMENT ====================
-// Map of userId (string) -> Set of socketId
+// ==================== STATE & TOKEN VERIFICATION ====================
 const userSockets = new Map();
-// Map of socketId -> { userId, role, name, avatar }
 const socketUsers = new Map();
-// Map of roomId -> { hostSocketId, hostUserId, info, viewers: Set<socketId>, viewersHistory: Map, duration, sessionCoins }
 const activeLiveRooms = new Map();
-// Map of roomId -> disconnect timeout for host background / resume grace period
 const roomDisconnectTimeouts = new Map();
-// Map of callId -> { callId, sessionId, callerId, receiverId, callType, caller, status, endedBy, reason, startedAt, acceptedAt, endedAt }
 const activeCalls = new Map();
-// Map of partyRoomId -> 8 seats array
 const partyRooms = new Map();
+const streamHistory = [];
 
-// Helper to get all equivalent IDs for a user (e.g. '1' <-> 'host_1')
+// Short-lived in-memory token verification cache (15s TTL, bounded size)
+const tokenCache = new Map();
+
+const timingSafeEqualString = (a, b) => {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
+const requestLaravelJson = (urlStr, payload, headers = {}) =>
+  new Promise((resolve, reject) => {
+    try {
+      const body = JSON.stringify(payload);
+      const client = urlStr.startsWith('https://') ? https : http;
+      const req = client.request(
+        urlStr,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+            'X-Socket-Secret': SOCKET_SECRET,
+            ...headers,
+          },
+          timeout: 5000,
+        },
+        (res) => {
+          let raw = '';
+          res.on('data', (chunk) => {
+            raw += chunk;
+          });
+          res.on('end', () => {
+            try {
+              const parsed = JSON.parse(raw || '{}');
+              resolve({ statusCode: res.statusCode || 500, body: parsed });
+            } catch {
+              resolve({ statusCode: res.statusCode || 500, body: null });
+            }
+          });
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error('Laravel verification timeout'));
+      });
+      req.on('error', reject);
+      req.write(body);
+      req.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+
+const verifySanctumToken = async (rawToken) => {
+  const token = String(rawToken || '').replace(/^Bearer\s+/i, '').trim();
+  if (!token) return null;
+
+  const cacheKey = crypto.createHash('sha256').update(token).digest('hex');
+  const cached = tokenCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.user;
+  }
+
+  try {
+    const { statusCode, body } = await requestLaravelJson(LARAVEL_VERIFY_TOKEN_URL, { token });
+    if (statusCode === 200 && body?.success && body?.user?.id) {
+      if (tokenCache.size >= 1000) {
+        tokenCache.clear();
+      }
+      tokenCache.set(cacheKey, {
+        user: body.user,
+        expiresAt: Date.now() + 15000,
+      });
+      return body.user;
+    }
+  } catch (err) {
+    console.warn('[Socket Auth] Token verification error:', err.message);
+  }
+  return null;
+};
+
 const getCandidateUserIds = (id) => {
   if (!id) return [];
   const raw = String(id).trim();
@@ -46,7 +194,6 @@ const getCandidateUserIds = (id) => {
     set.add(`host_${raw}`);
     set.add(`user_${raw}`);
   }
-  // Also extract numeric ID if prefixed like conv_5_123 or temp_5_123 or user_5
   const prefixMatch = raw.match(/^(?:conv|temp|user|host)_(\d+)/);
   if (prefixMatch && prefixMatch[1]) {
     set.add(prefixMatch[1]);
@@ -63,7 +210,6 @@ const isUserMatch = (idA, idB) => {
   return cA.some((a) => cB.includes(a));
 };
 
-// Helper to send to a user using all candidate ID forms with socket deduplication
 const emitToUser = (targetUserId, event, payload) => {
   const candidateIds = getCandidateUserIds(targetUserId);
   const targetSockets = new Set();
@@ -82,71 +228,49 @@ const emitToUser = (targetUserId, event, payload) => {
   return false;
 };
 
-// In-memory stream history (seed data + completed streams)
-const streamHistory = [
-  {
-    id: 'sh_seed_1',
-    roomId: 'room_live_seed_1',
-    hostId: '1',
-    title: 'Late Night Live Stream',
-    durationSeconds: 2740,
-    coinsEarned: 1850,
-    peakViewers: 28,
-    viewers: [
-      { id: 'u1', name: 'Aarav Sharma', avatar: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=800&q=80', joinedAt: 'Yesterday 10:15 PM', coinsSpent: 400 },
-      { id: 'u2', name: 'Rohan Verma', avatar: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=800&q=80', joinedAt: 'Yesterday 10:20 PM', coinsSpent: 650 },
-      { id: 'u3', name: 'Kabir Mehta', avatar: 'https://images.unsplash.com/photo-1522075469751-3a6694fb2f61?w=800&q=80', joinedAt: 'Yesterday 10:32 PM', coinsSpent: 800 },
-    ],
-    startedAt: new Date(Date.now() - 86400000).toISOString(),
-    endedAt: new Date(Date.now() - 86400000 + 2740000).toISOString(),
-  },
-  {
-    id: 'sh_seed_2',
-    roomId: 'room_live_seed_2',
-    hostId: '1',
-    title: 'Weekend Special Q&A with Fans',
-    durationSeconds: 3600,
-    coinsEarned: 2400,
-    peakViewers: 34,
-    viewers: [
-      { id: 'u4', name: 'Vikram Joshi', avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=800&q=80', joinedAt: '2 days ago', coinsSpent: 1200 },
-      { id: 'u5', name: 'Priya Sen', avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=800&q=80', joinedAt: '2 days ago', coinsSpent: 750 },
-      { id: 'u6', name: 'Neha Gupta', avatar: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=800&q=80', joinedAt: '2 days ago', coinsSpent: 450 },
-    ],
-    startedAt: new Date(Date.now() - 172800000).toISOString(),
-    endedAt: new Date(Date.now() - 172800000 + 3600000).toISOString(),
-  },
-];
+// Express auth middleware: accepts X-Socket-Secret OR valid Bearer Sanctum token
+const requireInternalOrTokenAuth = async (req, res, next) => {
+  const secretHeader = req.headers['x-socket-secret'];
+  if (secretHeader && timingSafeEqualString(secretHeader, SOCKET_SECRET)) {
+    req.isInternalService = true;
+    return next();
+  }
+
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const user = await verifySanctumToken(authHeader);
+    if (user) {
+      req.verifiedUser = user;
+      return next();
+    }
+  }
+
+  return res.status(401).json({ success: false, message: 'Unauthorized' });
+};
 
 // ==================== REST API ENDPOINTS ====================
 
-// Health check endpoint
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'Jodii Club Unified WebRTC & Socket Server',
-    connectedClients: socketUsers.size,
-    activeLiveRooms: activeLiveRooms.size,
-    activeCalls: activeCalls.size,
     timestamp: new Date().toISOString(),
   });
 });
 
-// 1. Get Host Stream History
-app.get('/api/live/history/:hostId', (req, res) => {
+app.get('/api/live/history/:hostId', requireInternalOrTokenAuth, (req, res) => {
   const hostId = String(req.params.hostId);
-  const list = streamHistory.filter((s) => !s.hostId || String(s.hostId) === hostId || hostId === 'all' || hostId === '1');
-  res.json({
-    success: true,
-    history: list,
-  });
+  if (!req.isInternalService && !isUserMatch(req.verifiedUser?.id, hostId)) {
+    return res.status(403).json({ success: false, message: 'Forbidden' });
+  }
+  const list = streamHistory.filter((s) => !s.hostId || isUserMatch(s.hostId, hostId));
+  return res.json({ success: true, history: list });
 });
 
-// 2. Check Active Live Stream for Host
-app.get('/api/live/active/:hostId', (req, res) => {
+app.get('/api/live/active/:hostId', requireInternalOrTokenAuth, (req, res) => {
   const hostId = String(req.params.hostId);
   for (const [roomId, room] of activeLiveRooms.entries()) {
-    if (String(room.hostUserId) === hostId || (room.info && String(room.info.hostId) === hostId)) {
+    if (isUserMatch(room.hostUserId, hostId)) {
       return res.json({
         success: true,
         activeStream: {
@@ -162,8 +286,7 @@ app.get('/api/live/active/:hostId', (req, res) => {
   return res.json({ success: true, activeStream: null });
 });
 
-// Check All Active Live Rooms & Hosts for Reconciliation
-app.get('/api/live/active-rooms', (req, res) => {
+app.get('/api/live/active-rooms', requireInternalOrTokenAuth, (req, res) => {
   const rooms = [];
   const activeHostIds = [];
   for (const [roomId, room] of activeLiveRooms.entries()) {
@@ -175,23 +298,15 @@ app.get('/api/live/active-rooms', (req, res) => {
       viewersCount: room.viewers ? room.viewers.size : 0,
       title: room.info?.title || 'Live Broadcast',
     });
-    if (room.hostUserId) {
-      activeHostIds.push(String(room.hostUserId));
-    }
+    if (room.hostUserId) activeHostIds.push(String(room.hostUserId));
   }
-  return res.json({
-    success: true,
-    count: rooms.length,
-    rooms,
-    activeHostIds,
-  });
+  return res.json({ success: true, count: rooms.length, rooms, activeHostIds });
 });
 
-// Stream Termination Helper
 const handleEndLiveStream = (data) => {
   const roomId = String(data?.roomId || data?.room_id || data?.streamId || '');
   const hostId = data?.hostId || data?.host_id ? String(data.hostId || data.host_id) : null;
-  console.log(`[Live Stream] Host explicitly ended live in room: ${roomId}, host: ${hostId}`);
+  console.log(`[Live Stream] Ending live in room: ${roomId}, host: ${hostId}`);
 
   if (roomId && roomDisconnectTimeouts.has(roomId)) {
     clearTimeout(roomDisconnectTimeouts.get(roomId));
@@ -203,116 +318,94 @@ const handleEndLiveStream = (data) => {
   const coinsEarned = Number(data?.coinsEarned || data?.coins_earned || (room ? room.sessionCoins : 0)) || 0;
 
   if (room) {
-    const historyItem = {
-      id: 'sh_' + Date.now(),
-      roomId,
-      hostId: hostId || room.hostUserId || '1',
-      title: room.info?.title || 'Live Broadcast',
-      durationSeconds: durationSeconds,
-      coinsEarned: coinsEarned,
-      peakViewers: room.viewersHistory ? room.viewersHistory.size : (room.viewers ? room.viewers.size : 1),
-      viewers: room.viewersHistory ? Array.from(room.viewersHistory.values()) : [],
-      startedAt: room.info?.startedAt || new Date(Date.now() - (durationSeconds * 1000)).toISOString(),
-      endedAt: new Date().toISOString(),
-    };
-    streamHistory.unshift(historyItem);
-    console.log(`[Stream History] Recorded stream ${roomId} with ${historyItem.viewers.length} viewers, duration: ${durationSeconds}s`);
-  } else if (roomId) {
     streamHistory.unshift({
       id: 'sh_' + Date.now(),
       roomId,
-      hostId: hostId || '1',
-      title: 'Live Broadcast',
-      durationSeconds: durationSeconds,
-      coinsEarned: coinsEarned,
-      peakViewers: 1,
-      viewers: [],
-      startedAt: new Date(Date.now() - (durationSeconds * 1000)).toISOString(),
+      hostId: hostId || room.hostUserId || '',
+      title: room.info?.title || 'Live Broadcast',
+      durationSeconds,
+      coinsEarned,
+      peakViewers: Math.max(Number(data?.peakViewers) || 0, room.viewers ? room.viewers.size : 0, 1),
+      viewers: room.viewersHistory ? Array.from(room.viewersHistory.values()) : [],
+      startedAt: room.info?.startedAt ? new Date(room.info.startedAt).toISOString() : new Date(Date.now() - durationSeconds * 1000).toISOString(),
       endedAt: new Date().toISOString(),
     });
+    if (streamHistory.length > 100) streamHistory.pop();
   }
 
-  // Notify viewers inside the room
+  const endPayload = {
+    roomId,
+    streamId: roomId,
+    hostId,
+    reason: data?.reason || data?.end_reason,
+    privateCallCallerId: data?.privateCallCallerId ? String(data.privateCallCallerId) : undefined,
+  };
+
   if (roomId) {
-    io.to(roomId).emit('stream:ended', { roomId, streamId: roomId, hostId });
-    io.to(`stream_${roomId}`).emit('stream:ended', { roomId, streamId: roomId, hostId });
+    io.to(roomId).emit('stream:ended', endPayload);
+    io.to(`stream_${roomId}`).emit('stream:ended', endPayload);
     activeLiveRooms.delete(roomId);
   }
 
   if (hostId) {
     for (const [rId, r] of activeLiveRooms.entries()) {
-      if (String(r.hostUserId) === hostId || (r.info && String(r.info.hostId) === hostId)) {
-        console.log(`[handleEndLiveStream] Also deleting active room ${rId} for host ${hostId}`);
+      if (isUserMatch(r.hostUserId, hostId)) {
         activeLiveRooms.delete(rId);
       }
     }
   }
 
-  // Broadcast globally so all discovery cards in user apps are removed immediately!
-  io.emit('stream:ended', { roomId, streamId: roomId, hostId });
-  io.emit('stream:ended_global', { roomId, streamId: roomId, hostId });
-  io.emit('live_stream_ended', { roomId, streamId: roomId, hostId });
+  io.emit('stream:ended', endPayload);
+  io.emit('stream:ended_global', endPayload);
+  io.emit('live_stream_ended', endPayload);
 
-  // Call Laravel API to update MySQL LiveRoom and Host table
-  try {
-    const postData = JSON.stringify({
-      room_id: roomId,
-      host_id: hostId,
-      duration_seconds: durationSeconds,
-      coins_earned: coinsEarned,
-      end_reason: data?.end_reason || 'socket_sync',
-    });
-    const req = http.request(
-      'http://127.0.0.1/projects/irshad/jodiiclub/api/v1/live/end-room',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(postData),
-        },
-        timeout: 3000,
-      },
-      (laravelRes) => {
-        // success
-      }
-    );
-    req.on('error', (e) => {
-      console.warn('[handleEndLiveStream] Failed to notify Laravel end-room:', e.message);
-    });
-    req.write(postData);
-    req.end();
-  } catch (err) {
-    console.warn('[handleEndLiveStream] Error calling Laravel end-room:', err);
-  }
+  requestLaravelJson(LARAVEL_END_ROOM_URL, {
+    room_id: roomId,
+    host_id: hostId,
+    duration_seconds: durationSeconds,
+    coins_earned: coinsEarned,
+    end_reason: data?.end_reason || 'socket_sync',
+  }).catch((e) => {
+    console.warn('[handleEndLiveStream] Failed to notify Laravel end-room:', e.message);
+  });
 };
 
-// REST endpoints to terminate an active live stream
-app.post('/api/live/end', (req, res) => {
-  handleEndLiveStream(req.body);
+const handleRestEndStream = (req, res) => {
+  const roomId = String(req.body?.roomId || req.body?.room_id || req.body?.streamId || '');
+  const room = roomId ? activeLiveRooms.get(roomId) : null;
+  if (!req.isInternalService) {
+    const callerId = String(req.verifiedUser?.id || '');
+    const reqHostId = req.body?.hostId || req.body?.host_id;
+    if (room && !isUserMatch(room.hostUserId, callerId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: you do not own this room' });
+    }
+    if (reqHostId && !isUserMatch(reqHostId, callerId)) {
+      return res.status(403).json({ success: false, message: 'Forbidden' });
+    }
+  }
+  handleEndLiveStream({
+    ...req.body,
+    hostId: req.isInternalService ? (req.body?.hostId || req.body?.host_id) : String(req.verifiedUser?.id || ''),
+  });
   return res.json({ success: true, message: 'Stream ended successfully' });
-});
+};
 
-app.post('/api/live-rooms/end', (req, res) => {
-  handleEndLiveStream(req.body);
-  return res.json({ success: true, message: 'Stream ended successfully' });
-});
+app.post('/api/live/end', requireInternalOrTokenAuth, handleRestEndStream);
+app.post('/api/live-rooms/end', requireInternalOrTokenAuth, handleRestEndStream);
+app.post('/api/live/end-room', requireInternalOrTokenAuth, handleRestEndStream);
 
-app.post('/api/live/end-room', (req, res) => {
-  handleEndLiveStream(req.body);
-  return res.json({ success: true, message: 'Stream ended successfully' });
-});
-
-// 3. Dynamic Host Dashboard Stats
-app.get('/api/host/dashboard/:hostId', (req, res) => {
+app.get('/api/host/dashboard/:hostId', requireInternalOrTokenAuth, (req, res) => {
   const hostId = String(req.params.hostId);
-  const hostStreams = streamHistory.filter((s) => !s.hostId || String(s.hostId) === hostId || hostId === 'all');
+  if (!req.isInternalService && !isUserMatch(req.verifiedUser?.id, hostId)) {
+    return res.status(403).json({ success: false, message: 'Forbidden' });
+  }
+  const hostStreams = streamHistory.filter((s) => !s.hostId || isUserMatch(s.hostId, hostId));
   const totalStreamSeconds = hostStreams.reduce((acc, s) => acc + (s.durationSeconds || 0), 0);
   const totalStreamHours = (totalStreamSeconds / 3600).toFixed(1);
-  const totalCoinsEarned = hostStreams.reduce((acc, s) => acc + (s.coinsEarned || 0), 0);
 
   let activeStream = null;
   for (const [roomId, room] of activeLiveRooms.entries()) {
-    if (String(room.hostUserId) === hostId || (room.info && String(room.info.hostId) === hostId)) {
+    if (isUserMatch(room.hostUserId, hostId)) {
       activeStream = {
         roomId,
         title: room.info?.title || 'Live Broadcast',
@@ -324,77 +417,93 @@ app.get('/api/host/dashboard/:hostId', (req, res) => {
     }
   }
 
-  res.json({
+  return res.json({
     success: true,
     data: {
       totalStreams: hostStreams.length,
-      streamHours: totalStreamHours !== '0.0' ? totalStreamHours : '18.5',
-      streamHoursWeek: totalStreamHours !== '0.0' ? totalStreamHours : '18.5',
-      totalFollowers: 142 + (hostStreams.length * 15),
-      audienceReach: 1420 + (hostStreams.length * 85),
-      availableCoins: 2450 + totalCoinsEarned,
-      totalEarningsRs: 894274.50,
-      availableEarningsRs: 877274.50,
-      todayEarningsRupees: 650,
+      streamHours: totalStreamHours,
+      streamHoursWeek: totalStreamHours,
       activeStream,
       recentStreams: hostStreams.slice(0, 5),
     },
   });
 });
 
+// ==================== SOCKET.IO HANDSHAKE AUTH ====================
+
+io.use(async (socket, next) => {
+  try {
+    const authHeader = socket.handshake.headers?.authorization || '';
+    const token =
+      socket.handshake.auth?.token ||
+      socket.handshake.query?.token ||
+      (authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '');
+
+    const user = await verifySanctumToken(token);
+    if (!user || !user.id) {
+      return next(new Error('Unauthorized: valid authentication token required'));
+    }
+
+    socket.verifiedUser = {
+      userId: String(user.id),
+      role: String(user.role || 'user'),
+      name: String(user.name || 'User'),
+      avatar: String(user.avatar || ''),
+    };
+    return next();
+  } catch (err) {
+    return next(new Error('Unauthorized'));
+  }
+});
+
 // ==================== SOCKET.IO CONNECTIONS ====================
 
 io.on('connection', (socket) => {
-  console.log(`[Socket Connected] ID: ${socket.id}`);
+  const verified = socket.verifiedUser;
+  console.log(`[Socket Connected] ID: ${socket.id}, Authenticated User: ${verified.userId} (${verified.role})`);
 
-  // 1. User Online Registration (Supports 'register_user' and 'user:register')
-  const handleUserRegister = (data) => {
-    if (!data || (!data.userId && !data.id)) return;
-    const userId = String(data.userId || data.id);
-    const candidateIds = getCandidateUserIds(userId);
-
+  const registerSocketMapping = (isOnlineFlag) => {
+    const candidateIds = getCandidateUserIds(verified.userId);
     socketUsers.set(socket.id, {
-      userId,
-      role: data.role || 'user',
-      name: data.name || 'Anonymous',
-      avatar: data.avatar,
+      userId: verified.userId,
+      role: verified.role,
+      name: verified.name,
+      avatar: verified.avatar,
     });
-
     candidateIds.forEach((cid) => {
       if (!userSockets.has(cid)) {
         userSockets.set(cid, new Set());
       }
       userSockets.get(cid).add(socket.id);
     });
+    return { candidateIds, isOnline: isOnlineFlag };
+  };
 
-    const isOnline = (data.isOnline !== undefined || data.is_online !== undefined)
+  // Pre-bind verified user immediately upon connection
+  registerSocketMapping(true);
+
+  const handleUserRegister = (data) => {
+    const isOnline = (data?.isOnline !== undefined || data?.is_online !== undefined)
       ? Boolean(data.isOnline ?? data.is_online)
       : true;
+    const { candidateIds } = registerSocketMapping(isOnline);
 
-    console.log(`[User Registered] User ${userId} (keys: ${candidateIds.join(', ')}) mapped to socket ${socket.id}, isOnline: ${isOnline}`);
-    socket.emit('registered', { success: true, userId, isOnline });
-    socket.broadcast.emit('user:online_status', {
-      userId,
-      hostId: userId,
+    socket.emit('registered', { success: true, userId: verified.userId, role: verified.role, isOnline });
+    const statusPayload = {
+      userId: verified.userId,
+      hostId: verified.userId,
       candidateIds,
       isOnline,
       is_online: isOnline,
-      name: data.name,
-    });
-    socket.broadcast.emit('host_status_change', {
-      userId,
-      hostId: userId,
-      candidateIds,
-      isOnline,
-      is_online: isOnline,
-      name: data.name,
-    });
+      name: verified.name,
+    };
+    socket.broadcast.emit('user:online_status', statusPayload);
+    socket.broadcast.emit('host_status_change', statusPayload);
 
-    // Check activeCalls: Deliver queued calls to newly registered receiver
+    // Deliver queued calls addressed specifically to this authenticated user
     for (const [cId, call] of activeCalls.entries()) {
-      if (call.status === 'ringing' && isUserMatch(call.receiverId, userId)) {
+      if (call.status === 'ringing' && isUserMatch(call.receiverId, verified.userId)) {
         if (Date.now() - call.startedAt < 35000) {
-          console.log(`[Register] Delivering queued incoming_call to newly registered receiver ${userId} for call ${cId}`);
           const incomingPayload = {
             callId: call.callId,
             sessionId: call.sessionId,
@@ -413,76 +522,73 @@ io.on('connection', (socket) => {
 
   socket.on('set_online_status', (data) => {
     if (!data) return;
-    const targetUserId = String(data.userId || data.hostId || '');
-    if (!targetUserId) return;
     const isOnline = Boolean(data.isOnline ?? data.is_online);
-    const candidateIds = getCandidateUserIds(targetUserId);
-    console.log(`[Online Status Changed] User/Host ${targetUserId} (keys: ${candidateIds.join(', ')}) -> ${isOnline ? 'ONLINE' : 'OFFLINE'}`);
-    io.emit('user:online_status', {
-      userId: targetUserId,
-      hostId: targetUserId,
+    const candidateIds = getCandidateUserIds(verified.userId);
+    const statusPayload = {
+      userId: verified.userId,
+      hostId: verified.userId,
       candidateIds,
       isOnline,
       is_online: isOnline,
-      name: data.name,
-    });
-    io.emit('host_status_change', {
-      userId: targetUserId,
-      hostId: targetUserId,
-      candidateIds,
-      isOnline,
-      is_online: isOnline,
-      name: data.name,
+      name: verified.name,
       allowVoiceCalls: data.allowVoiceCalls,
       allowVideoCalls: data.allowVideoCalls,
-    });
+    };
+    io.emit('user:online_status', statusPayload);
+    io.emit('host_status_change', statusPayload);
   });
 
   socket.on('host_status_change', (data) => {
-    if (!data) return;
-    const targetUserId = String(data.userId || data.hostId || '');
-    const candidateIds = targetUserId ? getCandidateUserIds(targetUserId) : [];
+    if (!data || verified.role !== 'host') return;
+    const candidateIds = getCandidateUserIds(verified.userId);
     const isOnline = (data.isOnline !== undefined || data.is_online !== undefined)
       ? Boolean(data.isOnline ?? data.is_online)
       : undefined;
     io.emit('host_status_change', {
       ...data,
+      userId: verified.userId,
+      hostId: verified.userId,
+      name: verified.name,
       ...(isOnline !== undefined ? { isOnline, is_online: isOnline } : {}),
       candidateIds,
     });
     if (isOnline !== undefined) {
       io.emit('user:online_status', {
-        userId: targetUserId,
-        hostId: targetUserId,
+        userId: verified.userId,
+        hostId: verified.userId,
         candidateIds,
         isOnline,
         is_online: isOnline,
-        name: data.name,
+        name: verified.name,
       });
     }
   });
 
   // ==================== 1-ON-1 CALL SIGNALING ====================
 
-  socket.on('call_initiate', (payload) => {
-    const callerInfo = socketUsers.get(socket.id);
-    const callerId = callerInfo ? callerInfo.userId : (payload.caller?.id || 'caller');
-    const receiverId = String(payload?.receiver?.id || payload?.receiverId || payload?.targetUserId);
-    const callId = payload.callId || 'call_' + Date.now();
-    console.log(`[Call Initiate] From ${callerId} to ${receiverId} (${payload.callType})`);
+  const isCallParticipant = (call) =>
+    !call || isUserMatch(call.callerId, verified.userId) || isUserMatch(call.receiverId, verified.userId);
+
+  const handleCallInitiate = (payload) => {
+    if (!payload) return;
+    const receiverId = String(payload?.receiver?.id || payload?.receiverId || payload?.targetUserId || '');
+    if (!receiverId) return;
+    const callId = String(payload.callId || 'call_' + Date.now());
+
+    const callerObj = {
+      id: verified.userId,
+      name: verified.name,
+      avatar: verified.avatar || payload.caller?.avatar,
+      role: verified.role,
+    };
 
     activeCalls.set(callId, {
       callId,
       sessionId: payload.sessionId,
-      callerId,
+      callerId: verified.userId,
       receiverId,
       callType: payload.callType || 'video',
-      caller: {
-        id: callerId,
-        name: callerInfo ? callerInfo.name : (payload.caller?.name || 'Caller'),
-        avatar: callerInfo?.avatar || payload.caller?.avatar,
-        role: callerInfo?.role || payload.caller?.role || 'user',
-      },
+      caller: callerObj,
       status: 'ringing',
       startedAt: Date.now(),
     });
@@ -491,160 +597,106 @@ io.on('connection', (socket) => {
       callId,
       sessionId: payload.sessionId,
       callType: payload.callType || 'video',
-      caller: {
-        id: callerId,
-        name: callerInfo ? callerInfo.name : (payload.caller?.name || 'Caller'),
-        avatar: callerInfo?.avatar || payload.caller?.avatar,
-        role: callerInfo?.role || payload.caller?.role || 'user',
-      },
+      caller: callerObj,
       receiverId,
     };
 
-    const delivered = emitToUser(receiverId, 'incoming_call', incomingData);
+    emitToUser(receiverId, 'incoming_call', incomingData);
     emitToUser(receiverId, 'call:incoming', incomingData);
+  };
+  socket.on('call_initiate', handleCallInitiate);
+  socket.on('call:initiate', handleCallInitiate);
 
-    if (!delivered) {
-      console.log(`[Call Initiate] Receiver ${receiverId} not yet connected; ringing active for call ${callId}`);
-    }
-  });
-  socket.on('call:initiate', (payload) => {
-    socket.emit('call_initiate', payload);
-  });
+  const handleCallAccept = (payload) => {
+    if (!payload?.callId) return;
+    const call = activeCalls.get(payload.callId);
+    if (call && !isCallParticipant(call)) return;
 
-  socket.on('call_accept', (payload) => {
-    const callId = payload.callId;
-    const targetId = payload.callerId || payload.remoteUserId || payload.targetUserId;
-    console.log(`[Call Accept] Call ${callId} accepted for ${targetId}`);
-
-    const call = activeCalls.get(callId);
     if (call) {
       call.status = 'connected';
       call.acceptedAt = Date.now();
     }
 
-    const acceptPayload = {
-      callId,
-      acceptedBy: socketUsers.get(socket.id)?.userId || payload.acceptedBy,
-    };
-
-    const recipient = targetId || (call ? call.callerId : null);
-    if (recipient) {
-      emitToUser(recipient, 'call_accepted', acceptPayload);
-      emitToUser(recipient, 'call:accepted', acceptPayload);
-    }
-  });
-  socket.on('call:accept', (payload) => {
-    const callId = payload.callId;
     const targetId = payload.callerId || payload.remoteUserId || payload.targetUserId;
-    const call = activeCalls.get(callId);
-    if (call) {
-      call.status = 'connected';
-      call.acceptedAt = Date.now();
-    }
-    const acceptPayload = {
-      callId,
-      acceptedBy: socketUsers.get(socket.id)?.userId || payload.acceptedBy,
-    };
     const recipient = targetId || (call ? call.callerId : null);
     if (recipient) {
+      const acceptPayload = { callId: payload.callId, acceptedBy: verified.userId };
       emitToUser(recipient, 'call_accepted', acceptPayload);
       emitToUser(recipient, 'call:accepted', acceptPayload);
     }
-  });
+  };
+  socket.on('call_accept', handleCallAccept);
+  socket.on('call:accept', handleCallAccept);
 
-  socket.on('call_reject', (payload) => {
-    const callId = payload.callId;
-    const targetUserId = payload.callerId || payload.targetUserId || payload.remoteUserId || payload.receiverId;
-    console.log(`[Call Reject] Call ${callId} rejected for ${targetUserId} by ${payload.endedBy}`);
+  const handleCallReject = (payload) => {
+    if (!payload?.callId) return;
+    const call = activeCalls.get(payload.callId);
+    if (call && !isCallParticipant(call)) return;
 
-    const call = activeCalls.get(callId);
+    const endedBy = verified.role === 'host' ? 'host' : 'user';
     if (call) {
       call.status = 'rejected';
-      call.endedBy = payload.endedBy || 'host';
+      call.endedBy = endedBy;
       call.reason = payload.reason || 'Call rejected';
       call.endedAt = Date.now();
       setTimeout(() => {
-        if (activeCalls.get(callId)?.status === 'rejected') {
-          activeCalls.delete(callId);
+        if (activeCalls.get(payload.callId)?.status === 'rejected') {
+          activeCalls.delete(payload.callId);
         }
       }, 5000);
     }
 
     const rejData = {
-      callId,
+      callId: payload.callId,
       reason: payload.reason || 'Call rejected',
-      endedBy: payload.endedBy || 'host',
+      endedBy,
     };
-
-    const recipient = targetUserId || (call ? call.callerId : null);
-    if (recipient) {
-      emitToUser(recipient, 'call_rejected', rejData);
-      emitToUser(recipient, 'call:rejected', rejData);
-    }
-  });
-  socket.on('call:reject', (payload) => {
-    const callId = payload.callId;
     const targetUserId = payload.callerId || payload.targetUserId || payload.remoteUserId || payload.receiverId;
-    const call = activeCalls.get(callId);
-    if (call) {
-      call.status = 'rejected';
-      call.endedBy = payload.endedBy || 'host';
-      call.reason = payload.reason || 'Call rejected';
-      call.endedAt = Date.now();
-      setTimeout(() => {
-        if (activeCalls.get(callId)?.status === 'rejected') {
-          activeCalls.delete(callId);
-        }
-      }, 5000);
-    }
-    const rejData = {
-      callId,
-      reason: payload.reason || 'Call rejected',
-      endedBy: payload.endedBy || 'host',
-    };
     const recipient = targetUserId || (call ? call.callerId : null);
     if (recipient) {
       emitToUser(recipient, 'call_rejected', rejData);
       emitToUser(recipient, 'call:rejected', rejData);
     }
-  });
+  };
+  socket.on('call_reject', handleCallReject);
+  socket.on('call:reject', handleCallReject);
 
   const handleCallEnd = (payload) => {
+    if (!payload) return;
     const callId = payload.callId;
     const targetUserId = payload.remoteUserId || payload.targetUserId || payload.receiverId || payload.callerId;
-    const sender = socketUsers.get(socket.id);
-    const endedBy = payload.endedBy || sender?.role || 'user';
+    const endedBy = verified.role === 'host' ? 'host' : 'user';
     const reason = payload.reason || (endedBy === 'host' ? 'ended_by_host' : 'ended_by_user');
-    console.log(`[Call End] Call ${callId} ended by ${endedBy} for ${targetUserId}`);
 
-    let call = activeCalls.get(callId);
-    if (!call && targetUserId) {
+    let call = callId ? activeCalls.get(callId) : null;
+    if (!call) {
       for (const c of activeCalls.values()) {
-        if (c.callId === callId || isUserMatch(c.callerId, targetUserId) || isUserMatch(c.receiverId, targetUserId)) {
-          call = c;
-          break;
+        if (isUserMatch(c.callerId, verified.userId) || isUserMatch(c.receiverId, verified.userId)) {
+          if (!targetUserId || isUserMatch(c.callerId, targetUserId) || isUserMatch(c.receiverId, targetUserId)) {
+            call = c;
+            break;
+          }
         }
       }
     }
+
+    if (call && !isCallParticipant(call)) return;
+
     if (call) {
       call.status = 'ended';
       call.endedBy = endedBy;
       call.reason = reason;
       call.endedAt = Date.now();
+      const cid = call.callId;
       setTimeout(() => {
-        if (activeCalls.get(callId)?.status === 'ended') {
-          activeCalls.delete(callId);
+        if (activeCalls.get(cid)?.status === 'ended') {
+          activeCalls.delete(cid);
         }
       }, 5000);
     }
 
-    const endPayload = {
-      callId,
-      endedBy,
-      reason,
-    };
-
-    const recipient = targetUserId || (call ? (isUserMatch(call.callerId, sender?.userId) ? call.receiverId : call.callerId) : null);
+    const endPayload = { callId, endedBy, reason };
+    const recipient = targetUserId || (call ? (isUserMatch(call.callerId, verified.userId) ? call.receiverId : call.callerId) : null);
     if (recipient) {
       emitToUser(recipient, 'call_ended', endPayload);
       emitToUser(recipient, 'call:ended', endPayload);
@@ -653,11 +705,10 @@ io.on('connection', (socket) => {
   socket.on('call_end', handleCallEnd);
   socket.on('call:end', handleCallEnd);
 
-  // Check call status on demand (e.g. when app resumes from background)
   socket.on('check_call_status', (data) => {
     const callId = data?.callId;
     const call = activeCalls.get(callId);
-    if (call) {
+    if (call && isCallParticipant(call)) {
       socket.emit('call_status_response', {
         callId,
         status: call.status,
@@ -680,13 +731,17 @@ io.on('connection', (socket) => {
     }
   });
 
-  // 1-on-1 In-Call Gifts
   const handleCallGift = (payload) => {
+    if (!payload) return;
     const targetUserId = payload.receiverId || payload.targetUserId || payload.remoteUserId || payload.hostId;
-    console.log(`[Call Gift] From ${payload.senderName || payload.senderId} to ${targetUserId}: ${payload.gift?.name}`);
     if (targetUserId) {
-      emitToUser(targetUserId, 'call_gift', payload);
-      emitToUser(targetUserId, 'call:gift', payload);
+      const safePayload = {
+        ...payload,
+        senderId: verified.userId,
+        senderName: verified.name,
+      };
+      emitToUser(targetUserId, 'call_gift', safePayload);
+      emitToUser(targetUserId, 'call:gift', safePayload);
     }
   };
   socket.on('call_gift', handleCallGift);
@@ -694,121 +749,106 @@ io.on('connection', (socket) => {
 
   // WebRTC 1-on-1 SDP Offer / Answer / ICE
   const handleWebRtcOffer = (payload) => {
-    const sender = socketUsers.get(socket.id);
+    if (!payload) return;
     const targetUserId = payload.targetUserId || payload.toUserId || payload.remoteUserId;
-    console.log(`[WebRTC 1-on-1 Offer] From ${sender?.userId} to ${targetUserId}`);
-    const data = {
+    if (!targetUserId) return;
+    emitToUser(targetUserId, 'webrtc_offer', {
       offer: payload.offer,
-      fromUserId: sender ? sender.userId : payload.fromUserId,
+      fromUserId: verified.userId,
       callId: payload.callId,
-    };
-    emitToUser(targetUserId, 'webrtc_offer', data);
+    });
   };
   socket.on('webrtc_offer', handleWebRtcOffer);
   socket.on('webrtc:offer', handleWebRtcOffer);
 
   const handleWebRtcAnswer = (payload) => {
-    const sender = socketUsers.get(socket.id);
+    if (!payload) return;
     const targetUserId = payload.targetUserId || payload.toUserId || payload.remoteUserId;
-    console.log(`[WebRTC 1-on-1 Answer] From ${sender?.userId} to ${targetUserId}`);
-    const data = {
+    if (!targetUserId) return;
+    emitToUser(targetUserId, 'webrtc_answer', {
       answer: payload.answer,
-      fromUserId: sender ? sender.userId : payload.fromUserId,
+      fromUserId: verified.userId,
       callId: payload.callId,
-    };
-    emitToUser(targetUserId, 'webrtc_answer', data);
+    });
   };
   socket.on('webrtc_answer', handleWebRtcAnswer);
   socket.on('webrtc:answer', handleWebRtcAnswer);
 
   const handleWebRtcIce = (payload) => {
-    const sender = socketUsers.get(socket.id);
+    if (!payload) return;
     const targetUserId = payload.targetUserId || payload.toUserId || payload.remoteUserId;
-    const data = {
+    if (!targetUserId) return;
+    emitToUser(targetUserId, 'webrtc_ice_candidate', {
       candidate: payload.candidate,
-      fromUserId: sender ? sender.userId : payload.fromUserId,
+      fromUserId: verified.userId,
       callId: payload.callId,
-    };
-    emitToUser(targetUserId, 'webrtc_ice_candidate', data);
+    });
   };
   socket.on('webrtc_ice_candidate', handleWebRtcIce);
   socket.on('webrtc:ice_candidate', handleWebRtcIce);
 
-  // Backward compatibility: webrtc_signal
-  socket.on('webrtc_signal', (payload) => {
-    const sender = socketUsers.get(socket.id);
+  const handleWebRtcSignal = (payload) => {
+    if (!payload) return;
     const targetUserId = payload.targetUserId || payload.toUserId;
+    if (!targetUserId) return;
     const data = {
       signal: payload.signal || payload.signalData,
       signalData: payload.signal || payload.signalData,
       type: payload.type,
-      fromUserId: sender ? sender.userId : null,
+      fromUserId: verified.userId,
     };
     emitToUser(targetUserId, 'webrtc_signal', data);
     emitToUser(targetUserId, 'webrtc:signal', data);
-  });
-  socket.on('webrtc:signal', (payload) => {
-    const sender = socketUsers.get(socket.id);
-    const targetUserId = payload.targetUserId || payload.toUserId;
-    const data = {
-      signal: payload.signal || payload.signalData,
-      signalData: payload.signal || payload.signalData,
-      type: payload.type,
-      fromUserId: sender ? sender.userId : null,
-    };
-    emitToUser(targetUserId, 'webrtc_signal', data);
-    emitToUser(targetUserId, 'webrtc:signal', data);
-  });
+  };
+  socket.on('webrtc_signal', handleWebRtcSignal);
+  socket.on('webrtc:signal', handleWebRtcSignal);
 
   // ==================== LIVE STREAMING (1-TO-MANY WEBRTC) ====================
 
+  const isRoomHost = (room) => Boolean(room && (room.hostSocketId === socket.id || isUserMatch(room.hostUserId, verified.userId)));
+
   socket.on('host:went_live', (data) => {
-    const roomId = String(data.roomId || 'room_' + Date.now());
+    if (verified.role !== 'host') return;
+    const roomId = String(data?.roomId || 'room_' + Date.now());
     socket.join(roomId);
     socket.join(`stream_${roomId}`);
 
-    // Cancel any pending disconnect grace timer for this room
     if (roomDisconnectTimeouts.has(roomId)) {
       clearTimeout(roomDisconnectTimeouts.get(roomId));
       roomDisconnectTimeouts.delete(roomId);
-      console.log(`[Live Stream] Host reconnected/resumed in room: ${roomId}`);
     }
 
-    let existingViewers = new Set();
-    if (activeLiveRooms.has(roomId)) {
-      existingViewers = activeLiveRooms.get(roomId).viewers;
-    }
+    const prevRoom = activeLiveRooms.get(roomId);
+    const existingViewers = prevRoom ? prevRoom.viewers : new Set();
     existingViewers.delete(socket.id);
 
     activeLiveRooms.set(roomId, {
       hostSocketId: socket.id,
-      hostUserId: String(data.hostId),
-      info: data,
+      hostUserId: verified.userId,
+      info: { ...(data || {}), hostId: verified.userId, hostName: data?.hostName || verified.name },
       viewers: existingViewers,
-      viewersHistory: activeLiveRooms.get(roomId)?.viewersHistory || new Map(),
-      duration: data.duration || 0,
+      viewersHistory: prevRoom?.viewersHistory || new Map(),
+      duration: data?.duration || 0,
     });
-    console.log(`[Live Stream] Host went live in room: ${roomId} (Socket: ${socket.id})`);
-    
+
     const liveAlertPayload = {
+      ...(data || {}),
       roomId,
       streamId: roomId,
-      hostId: String(data.hostId),
-      hostName: data.hostName || 'Live Host',
-      avatar: data.avatar || data.hostAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=800&q=80',
-      coverImage: data.coverImage || data.avatar || 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=800&q=80',
-      title: data.title || 'Live Broadcast',
-      category: data.category || 'Live Lounge',
+      hostId: verified.userId,
+      hostName: data?.hostName || verified.name,
+      avatar: data?.avatar || data?.hostAvatar || verified.avatar,
+      coverImage: data?.coverImage || data?.avatar || verified.avatar,
+      title: data?.title || 'Live Broadcast',
+      category: data?.category || 'Live Lounge',
       viewersCount: 1,
-      tags: data.tags || ['#Live', '#Official'],
+      tags: data?.tags || ['#Live', '#Official'],
       startedAt: new Date().toISOString(),
-      ...data,
     };
     io.emit('live_stream_started', liveAlertPayload);
     socket.broadcast.emit('host:live_alert', liveAlertPayload);
     io.emit('host:went_live_broadcast', liveAlertPayload);
 
-    // If viewers joined before host:went_live, tell host to initiate WebRTC for each
     existingViewers.forEach((viewerSocketId) => {
       if (viewerSocketId !== socket.id) {
         io.to(socket.id).emit('viewer:joined', {
@@ -820,8 +860,11 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('join_live', (data) => {
-    const roomId = String(data.roomId || data.streamId);
+  const handleJoinLive = (data) => {
+    if (!data) return;
+    const roomId = String(data.roomId || data.streamId || '');
+    if (!roomId) return;
+
     socket.join(roomId);
     socket.join(`stream_${roomId}`);
 
@@ -837,33 +880,30 @@ io.on('connection', (socket) => {
       activeLiveRooms.set(roomId, room);
     }
 
-    if (room.hostSocketId === socket.id || (room.hostUserId && data?.user && String(data.user.id) === String(room.hostUserId))) {
+    if (room.hostSocketId === socket.id || (room.hostUserId && isUserMatch(verified.userId, room.hostUserId))) {
       room.hostSocketId = socket.id;
       return;
     }
 
-    if (!room.viewersHistory) {
-      room.viewersHistory = new Map();
-    }
-    if (data?.user && data.user.id) {
-      room.viewersHistory.set(String(data.user.id), {
-        id: String(data.user.id),
-        name: data.user.name || 'Viewer',
-        avatar: data.user.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=800&q=80',
-        joinedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        coinsSpent: 0,
-      });
-    }
+    const viewerObj = {
+      id: verified.userId,
+      name: data.user?.name || verified.name,
+      avatar: data.user?.avatar || verified.avatar || '',
+    };
 
+    room.viewersHistory.set(verified.userId, {
+      ...viewerObj,
+      joinedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      coinsSpent: 0,
+    });
     room.viewers.add(socket.id);
 
     if (room.hostSocketId) {
-      console.log(`[Live WebRTC] Notifying host ${room.hostSocketId} that viewer ${socket.id} joined room ${roomId}`);
       io.to(room.hostSocketId).emit('viewer:joined', {
         viewerSocketId: socket.id,
-        user: data.user,
+        user: viewerObj,
         viewerCount: room.viewers.size,
-        roomId: roomId,
+        roomId,
       });
     }
 
@@ -878,31 +918,29 @@ io.on('connection', (socket) => {
     });
     io.to(roomId).emit('user_joined_live', {
       roomId,
-      user: data.user,
+      user: viewerObj,
       count: room.viewers.size,
     });
     if (room.filter) {
       socket.emit('stream:filter_changed', room.filter);
     }
-    console.log(`[Live Stream] Viewer ${socket.id} joined room ${roomId}. Total: ${room.viewers.size}`);
-  });
-  socket.on('stream:join', (data) => {
-    socket.emit('join_live', data);
-  });
+  };
+  socket.on('join_live', handleJoinLive);
+  socket.on('stream:join', handleJoinLive);
 
   socket.on('host:update_filter', (data) => {
-    const roomId = String(data.roomId || data.streamId);
-    let room = activeLiveRooms.get(roomId);
-    if (room) {
-      room.filter = data;
-    }
+    const roomId = String(data?.roomId || data?.streamId || '');
+    const room = activeLiveRooms.get(roomId);
+    if (!room || !isRoomHost(room)) return;
+    room.filter = data;
     socket.to(roomId).emit('stream:filter_changed', data);
     socket.to(`stream_${roomId}`).emit('stream:filter_changed', data);
-    console.log(`[Live Stream] Host updated filter in room ${roomId}:`, data.filterId);
   });
 
-  socket.on('leave_live', (data) => {
-    const roomId = String(data.roomId || data.streamId);
+  const handleLeaveLive = (data) => {
+    if (!data) return;
+    const roomId = String(data.roomId || data.streamId || '');
+    if (!roomId) return;
     socket.leave(roomId);
     socket.leave(`stream_${roomId}`);
 
@@ -925,18 +963,18 @@ io.on('connection', (socket) => {
       });
       io.to(roomId).emit('user_left_live', {
         roomId,
-        user: data.user,
+        user: { id: verified.userId, name: verified.name },
         count: room.viewers.size,
       });
     }
-  });
-  socket.on('stream:leave', (data) => {
-    socket.emit('leave_live', data);
-  });
+  };
+  socket.on('leave_live', handleLeaveLive);
+  socket.on('stream:leave', handleLeaveLive);
 
-  // Host sends WebRTC offer to specific viewer
   socket.on('live:offer', (payload) => {
-    console.log(`[Live WebRTC] Host offer -> Viewer ${payload.viewerSocketId}`);
+    if (!payload?.viewerSocketId) return;
+    const room = activeLiveRooms.get(String(payload.roomId || ''));
+    if (room && !isRoomHost(room)) return;
     io.to(payload.viewerSocketId).emit('live:offer', {
       offer: payload.offer,
       roomId: payload.roomId,
@@ -944,10 +982,9 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Viewer sends WebRTC answer back to host
   socket.on('live:answer', (payload) => {
-    console.log(`[Live WebRTC] Viewer answer -> Host`);
-    const room = activeLiveRooms.get(String(payload.roomId));
+    if (!payload) return;
+    const room = activeLiveRooms.get(String(payload.roomId || ''));
     if (room && room.hostSocketId) {
       io.to(room.hostSocketId).emit('live:answer', {
         answer: payload.answer,
@@ -963,8 +1000,8 @@ io.on('connection', (socket) => {
     }
   });
 
-  // ICE candidates between Host and Viewer
   socket.on('live:ice', (payload) => {
+    if (!payload) return;
     const destSocketId = payload.targetSocketId || payload.hostSocketId;
     if (destSocketId) {
       io.to(destSocketId).emit('live:ice', {
@@ -973,7 +1010,7 @@ io.on('connection', (socket) => {
         roomId: payload.roomId,
       });
     } else {
-      const room = activeLiveRooms.get(String(payload.roomId));
+      const room = activeLiveRooms.get(String(payload.roomId || ''));
       if (room && room.hostSocketId && socket.id !== room.hostSocketId) {
         io.to(room.hostSocketId).emit('live:ice', {
           candidate: payload.candidate,
@@ -984,22 +1021,23 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Video frame relay fallback for live streaming
   socket.on('stream:video_frame', (payload) => {
-    if (payload?.streamId && payload?.frame) {
-      socket.to(`stream_${payload.streamId}`).emit('stream:video_frame', payload);
-    }
+    if (!payload?.streamId || !payload?.frame) return;
+    const room = activeLiveRooms.get(String(payload.streamId));
+    if (room && !isRoomHost(room)) return;
+    socket.to(`stream_${payload.streamId}`).emit('stream:video_frame', payload);
   });
 
-  // Viewer sends private call request to host during live stream
   socket.on('stream:request_private_call', (payload) => {
-    console.log(`[Live Call Request] Viewer ${socket.id} -> Host ${payload.hostId}`);
+    if (!payload) return;
     const streamId = String(payload.streamId || '');
     const room = activeLiveRooms.get(streamId);
-    const hostSocketId = (room && room.hostSocketId);
+    const hostSocketId = room && room.hostSocketId;
 
     const callPayload = {
       ...payload,
+      callerId: verified.userId,
+      callerName: verified.name,
       viewerSocketId: socket.id,
     };
 
@@ -1008,101 +1046,107 @@ io.on('connection', (socket) => {
     } else if (payload.hostId) {
       emitToUser(String(payload.hostId), 'stream:private_call_request_received', callPayload);
     }
-    io.to(`stream_${streamId}`).emit('stream:private_call_request_received', callPayload);
   });
 
-  // Viewer cancels private call request
   socket.on('stream:cancel_private_call', (payload) => {
-    console.log(`[Live Call Cancel] Request ${payload.requestId}`);
+    if (!payload) return;
     const streamId = String(payload.streamId || '');
     const room = activeLiveRooms.get(streamId);
-    const hostSocketId = (room && room.hostSocketId);
+    const hostSocketId = room && room.hostSocketId;
+    const cancelPayload = { ...payload, callerId: verified.userId };
 
     if (hostSocketId) {
-      io.to(hostSocketId).emit('stream:private_call_request_cancelled', payload);
+      io.to(hostSocketId).emit('stream:private_call_request_cancelled', cancelPayload);
     } else if (payload.hostId) {
-      emitToUser(String(payload.hostId), 'stream:private_call_request_cancelled', payload);
+      emitToUser(String(payload.hostId), 'stream:private_call_request_cancelled', cancelPayload);
     }
-    io.to(`stream_${streamId}`).emit('stream:private_call_request_cancelled', payload);
   });
 
-  // Host responds to private call request (accept or reject)
   socket.on('stream:respond_private_call', (payload) => {
-    console.log(`[Live Call Response] Host -> Action: ${payload.action} for caller: ${payload.callerId}`);
-    const streamId = String(payload.streamId || '');
-    const eventName = payload.action === 'accept' ? 'stream:private_call_accepted' : 'stream:private_call_rejected';
+    if (!payload) return;
+    const room = activeLiveRooms.get(String(payload.streamId || ''));
+    if (room && !isRoomHost(room)) return;
 
+    const eventName = payload.action === 'accept' ? 'stream:private_call_accepted' : 'stream:private_call_rejected';
     const sessionData = {
       ...payload,
+      hostId: verified.userId,
       callChannelId: payload.callChannelId || `call_${Date.now()}_${Math.random().toString(36).substring(7)}`,
     };
 
-    let delivered = false;
-    if (payload.viewerSocketId) {
-      io.to(payload.viewerSocketId).emit(eventName, sessionData);
-      delivered = true;
-    }
-    if (!delivered && payload.callerId) {
+    const viewerSock = payload.viewerSocketId ? io.sockets.sockets.get(payload.viewerSocketId) : null;
+    if (viewerSock) {
+      viewerSock.emit(eventName, sessionData);
+    } else if (payload.callerId) {
       emitToUser(String(payload.callerId), eventName, sessionData);
-      delivered = true;
     }
-    if (streamId) {
-      io.to(`stream_${streamId}`).emit(eventName, sessionData);
-    }
-    socket.emit(eventName, sessionData);
   });
 
-  socket.on('stream:ended', handleEndLiveStream);
-  socket.on('stream:end', handleEndLiveStream);
-  socket.on('host:ended_live', handleEndLiveStream);
+  const handleHostEndLiveSocket = (data) => {
+    if (!data) return;
+    const roomId = String(data?.roomId || data?.room_id || data?.streamId || '');
+    const room = roomId ? activeLiveRooms.get(roomId) : null;
+    if (room && !isRoomHost(room)) return;
+    if (!room && verified.role !== 'host') return;
+    handleEndLiveStream({ ...data, hostId: verified.userId });
+  };
+  socket.on('stream:ended', handleHostEndLiveSocket);
+  socket.on('stream:end', handleHostEndLiveSocket);
+  socket.on('host:ended_live', handleHostEndLiveSocket);
 
-  // Sync stream duration in real-time so it survives disconnects/resumes
   socket.on('stream:duration_sync', (data) => {
     const roomId = String(data?.roomId || data?.streamId || '');
     const duration = Number(data?.duration) || 0;
-    if (roomId && activeLiveRooms.has(roomId)) {
-      const room = activeLiveRooms.get(roomId);
+    const room = activeLiveRooms.get(roomId);
+    if (room && isRoomHost(room)) {
       room.duration = duration;
       if (room.info) room.info.duration = duration;
     }
   });
 
   // Live Chat, Gifts, and Hearts
-  socket.on('live_comment', (data) => {
-    const roomId = String(data.roomId || data.streamId);
-    const comment = data.comment || { user: data.user || 'Viewer', text: data.text || '' };
-    const commentId = comment.id || 'lc_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-    comment.id = commentId;
+  const handleLiveComment = (data) => {
+    if (!data) return;
+    const roomId = String(data.roomId || data.streamId || '');
+    if (!roomId) return;
+    const baseComment = data.comment && typeof data.comment === 'object' ? { ...data.comment } : { text: data.text || '' };
+    const comment = {
+      ...baseComment,
+      id: baseComment.id || 'lc_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
+      userId: verified.userId,
+      user: baseComment.user || verified.name,
+    };
     const payload = {
       roomId,
       comment,
       timestamp: new Date().toISOString(),
     };
-    console.log(`[Live Chat] Room ${roomId} -> ${comment.user}: ${comment.text}`);
     io.to(roomId).emit('new_live_comment', payload);
     io.to(`stream_${roomId}`).emit('new_live_comment', payload);
     io.to(`stream_${roomId}`).emit('stream:new_comment', comment);
-  });
-  socket.on('stream:comment', (data) => {
-    socket.emit('live_comment', data);
-  });
+  };
+  socket.on('live_comment', handleLiveComment);
+  socket.on('stream:comment', handleLiveComment);
 
-  socket.on('live_gift', (data) => {
-    const roomId = String(data.roomId || data.streamId);
-    const gift = data.gift || data;
-    const giftId = gift.id || 'gift_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-    gift.id = giftId;
+  const handleLiveGift = (data) => {
+    if (!data) return;
+    const roomId = String(data.roomId || data.streamId || '');
+    if (!roomId) return;
+    const rawGift = data.gift && typeof data.gift === 'object' ? { ...data.gift } : { ...data };
+    const gift = {
+      ...rawGift,
+      id: rawGift.id || 'gift_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
+      sender: verified.name,
+      senderId: verified.userId,
+    };
 
     const room = activeLiveRooms.get(roomId);
     if (room) {
       room.sessionCoins = (room.sessionCoins || 0) + (Number(gift.coins) || 0);
       if (room.viewersHistory) {
-        const senderName = gift.sender || data.user || 'Viewer';
-        for (const v of room.viewersHistory.values()) {
-          if (v.name === senderName) {
-            v.coinsSpent = (v.coinsSpent || 0) + (Number(gift.coins) || 0);
-            break;
-          }
+        const entry = room.viewersHistory.get(verified.userId);
+        if (entry) {
+          entry.coinsSpent = (entry.coinsSpent || 0) + (Number(gift.coins) || 0);
         }
       }
     }
@@ -1112,42 +1156,43 @@ io.on('connection', (socket) => {
       gift,
       timestamp: new Date().toISOString(),
     };
-    console.log(`[Live Gift] Room ${roomId} -> ${gift.name} from ${gift.sender || 'Viewer'}`);
     io.to(roomId).emit('new_live_gift', payload);
     io.to(`stream_${roomId}`).emit('new_live_gift', payload);
-    io.to(`stream_${roomId}`).emit('stream:gift_received', { gift, sender: gift.sender, timestamp: Date.now() });
-  });
-  socket.on('stream:gift', (data) => {
-    socket.emit('live_gift', data);
-  });
+    io.to(`stream_${roomId}`).emit('stream:gift_received', { gift, sender: verified.name, timestamp: Date.now() });
+  };
+  socket.on('live_gift', handleLiveGift);
+  socket.on('stream:gift', handleLiveGift);
 
-  socket.on('live_heart', (data) => {
-    const roomId = String(data.roomId || data.streamId);
-    io.to(roomId).emit('live_heart', data);
-    io.to(`stream_${roomId}`).emit('new_live_heart', { roomId, user: data.user, timestamp: Date.now() });
-    io.to(`stream_${roomId}`).emit('stream:heart_burst', { user: data.user, timestamp: Date.now() });
-  });
-  socket.on('stream:heart', (data) => {
-    socket.emit('live_heart', data);
-  });
+  const handleLiveHeart = (data) => {
+    if (!data) return;
+    const roomId = String(data.roomId || data.streamId || '');
+    if (!roomId) return;
+    io.to(roomId).emit('live_heart', { ...data, userId: verified.userId, user: verified.name });
+    io.to(`stream_${roomId}`).emit('new_live_heart', { roomId, user: verified.name, timestamp: Date.now() });
+    io.to(`stream_${roomId}`).emit('stream:heart_burst', { user: verified.name, timestamp: Date.now() });
+  };
+  socket.on('live_heart', handleLiveHeart);
+  socket.on('stream:heart', handleLiveHeart);
 
   // ==================== 8-MIC PARTY LOUNGE ====================
-  const handlePartyJoin = ({ roomId, user }) => {
-    socket.join(`party_${roomId}`);
-    console.log(`[Party Join] User joined party_${roomId}`);
+  const handlePartyJoin = ({ roomId }) => {
+    if (roomId) socket.join(`party_${roomId}`);
   };
   socket.on('join_party_room', handlePartyJoin);
   socket.on('party:join', handlePartyJoin);
 
-  const handlePartySeat = ({ roomId, seats, action, seatIndex, user }) => {
+  const handlePartySeat = ({ roomId, seats, action, seatIndex }) => {
+    if (!roomId) return;
     partyRooms.set(roomId, seats);
-    io.to(`party_${roomId}`).emit('party_seat_updated', { roomId, seats, action, seatIndex, user });
-    io.to(`party_${roomId}`).emit('party:seats_updated', { seats, action, seatIndex, user });
+    const userPayload = { id: verified.userId, name: verified.name, avatar: verified.avatar };
+    io.to(`party_${roomId}`).emit('party_seat_updated', { roomId, seats, action, seatIndex, user: userPayload });
+    io.to(`party_${roomId}`).emit('party:seats_updated', { seats, action, seatIndex, user: userPayload });
   };
   socket.on('party_seat_action', handlePartySeat);
   socket.on('party:seat_action', handlePartySeat);
 
   const handlePartySpeaking = ({ roomId, seatIndex, isSpeaking }) => {
+    if (!roomId) return;
     io.to(`party_${roomId}`).emit('party_speaking_wave', { roomId, seatIndex, isSpeaking });
     io.to(`party_${roomId}`).emit('party:speaking_state', { seatIndex, isSpeaking });
   };
@@ -1160,7 +1205,6 @@ io.on('connection', (socket) => {
     const convId = String(data.conversationId || data.convId || '');
     if (convId) {
       socket.join(`chat_${convId}`);
-      console.log(`[Chat Room Join] Socket ${socket.id} joined chat_${convId}`);
       const numMatch = convId.match(/\d+/);
       if (numMatch && numMatch[0]) {
         socket.join(`chat_conv_${numMatch[0]}`);
@@ -1180,21 +1224,21 @@ io.on('connection', (socket) => {
     }
   });
 
-  const handleChatMessage = (msg) => {
-    if (!msg) return;
-    const receiverId = String(msg.receiverId || msg.recipientId || msg.toUserId || '');
-    const convId = String(msg.conversationId || '');
-    console.log(`[Chat Message] From ${msg.senderId} to ${receiverId} (Conv: ${convId}, Type: ${msg.type})`);
-    if (!msg.id) {
-      msg.id = 'msg_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-    }
-    if (!msg.clientMsgId) {
-      msg.clientMsgId = msg.id;
-    }
+  const handleChatMessage = (rawMsg) => {
+    if (!rawMsg) return;
+    const receiverId = String(rawMsg.receiverId || rawMsg.recipientId || rawMsg.toUserId || '');
+    const convId = String(rawMsg.conversationId || '');
+    const msgId = rawMsg.id || 'msg_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
 
-    const deliveredSockets = new Set();
-    deliveredSockets.add(socket.id); // Never echo back to sender socket
+    const msg = {
+      ...rawMsg,
+      id: msgId,
+      clientMsgId: rawMsg.clientMsgId || msgId,
+      senderId: verified.userId,
+      senderName: rawMsg.senderName || verified.name,
+    };
 
+    const deliveredSockets = new Set([socket.id]);
     const sendMsgToSocket = (sid) => {
       if (!deliveredSockets.has(sid)) {
         deliveredSockets.add(sid);
@@ -1202,26 +1246,21 @@ io.on('connection', (socket) => {
       }
     };
 
-    // 1. Deliver directly to receiver's registered sockets
     if (receiverId) {
-      const candidates = getCandidateUserIds(receiverId);
-      for (const cid of candidates) {
+      for (const cid of getCandidateUserIds(receiverId)) {
         const sIds = userSockets.get(cid);
         if (sIds) sIds.forEach(sendMsgToSocket);
       }
     }
 
-    // 2. Deliver to user extracted from temporary convId like conv_5_123 or temp_5_123
     if (convId) {
       const match = convId.match(/^(?:conv|temp)_(\d+)_/);
       if (match && match[1]) {
-        const candidates = getCandidateUserIds(match[1]);
-        for (const cid of candidates) {
+        for (const cid of getCandidateUserIds(match[1])) {
           const sIds = userSockets.get(cid);
           if (sIds) sIds.forEach(sendMsgToSocket);
         }
       }
-      // Deliver to chat room participants (excluding already delivered sockets & sender)
       const roomClients = io.sockets.adapter.rooms.get(`chat_${convId}`);
       if (roomClients) roomClients.forEach(sendMsgToSocket);
       const numMatch = convId.match(/\d+/);
@@ -1240,16 +1279,22 @@ io.on('connection', (socket) => {
     if (!payload) return;
     const receiverId = String(payload.receiverId || payload.recipientId || payload.toUserId || '');
     const convId = String(payload.conversationId || '');
-    console.log(`[Chat Gift Sent] From ${payload.senderId} to ${receiverId}: ${payload.gift?.name || payload.giftName}`);
     const giftId = payload.id || ('gift_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7));
-    payload.id = giftId;
-    payload.clientMsgId = payload.clientMsgId || giftId;
-    const giftMsg = {
+
+    const safePayload = {
+      ...payload,
       id: giftId,
       clientMsgId: payload.clientMsgId || giftId,
+      senderId: verified.userId,
+      senderName: verified.name,
+    };
+
+    const giftMsg = {
+      id: giftId,
+      clientMsgId: safePayload.clientMsgId,
       conversationId: payload.conversationId,
-      senderId: String(payload.senderId),
-      senderName: payload.senderName || 'Sender',
+      senderId: verified.userId,
+      senderName: verified.name,
       text: payload.text || `🎁 Sent ${payload.gift?.name || payload.giftName}`,
       type: 'gift',
       gift: payload.gift,
@@ -1258,20 +1303,17 @@ io.on('connection', (socket) => {
       timestamp: 'Just now',
     };
 
-    const deliveredSockets = new Set();
-    deliveredSockets.add(socket.id); // Never echo back to sender socket
-
+    const deliveredSockets = new Set([socket.id]);
     const sendGiftToSocket = (sid) => {
       if (!deliveredSockets.has(sid)) {
         deliveredSockets.add(sid);
-        io.to(sid).emit('chat_gift_received', payload);
+        io.to(sid).emit('chat_gift_received', safePayload);
         io.to(sid).emit('new_message', giftMsg);
       }
     };
 
     if (receiverId) {
-      const candidates = getCandidateUserIds(receiverId);
-      for (const cid of candidates) {
+      for (const cid of getCandidateUserIds(receiverId)) {
         const sIds = userSockets.get(cid);
         if (sIds) sIds.forEach(sendGiftToSocket);
       }
@@ -1279,8 +1321,7 @@ io.on('connection', (socket) => {
     if (convId) {
       const match = convId.match(/^(?:conv|temp)_(\d+)_/);
       if (match && match[1]) {
-        const candidates = getCandidateUserIds(match[1]);
-        for (const cid of candidates) {
+        for (const cid of getCandidateUserIds(match[1])) {
           const sIds = userSockets.get(cid);
           if (sIds) sIds.forEach(sendGiftToSocket);
         }
@@ -1296,9 +1337,12 @@ io.on('connection', (socket) => {
   });
 
   const handleTyping = (data) => {
-    const receiverId = String(data.receiverId || data.recipientId || data.toUserId);
-    emitToUser(receiverId, 'typing', data);
-    emitToUser(receiverId, 'chat:typing', data);
+    if (!data) return;
+    const receiverId = String(data.receiverId || data.recipientId || data.toUserId || '');
+    if (!receiverId) return;
+    const safeTyping = { ...data, senderId: verified.userId };
+    emitToUser(receiverId, 'typing', safeTyping);
+    emitToUser(receiverId, 'chat:typing', safeTyping);
   };
   socket.on('typing', handleTyping);
   socket.on('chat:typing', handleTyping);
@@ -1306,7 +1350,6 @@ io.on('connection', (socket) => {
   // ==================== DISCONNECT HANDLER ====================
 
   socket.on('disconnect', () => {
-    console.log(`[Socket Disconnected] ID: ${socket.id}`);
     const uInfo = socketUsers.get(socket.id);
     if (uInfo) {
       const candidateIds = getCandidateUserIds(uInfo.userId);
@@ -1314,48 +1357,34 @@ io.on('connection', (socket) => {
         const set = userSockets.get(cid);
         if (set) {
           set.delete(socket.id);
-          if (set.size === 0) {
-            userSockets.delete(cid);
-          }
+          if (set.size === 0) userSockets.delete(cid);
         }
       });
       socketUsers.delete(socket.id);
       const isStillConnected = userSockets.has(uInfo.userId) && userSockets.get(uInfo.userId).size > 0;
-      if (!isStillConnected) {
-        socket.broadcast.emit('user:online_status', {
+      if (!isStillConnected && uInfo.role !== 'host') {
+        const offlinePayload = {
           userId: uInfo.userId,
           hostId: uInfo.userId,
           candidateIds,
           name: uInfo.name,
           isOnline: false,
           is_online: false,
-        });
-        socket.broadcast.emit('host_status_change', {
-          userId: uInfo.userId,
-          hostId: uInfo.userId,
-          candidateIds,
-          name: uInfo.name,
-          isOnline: false,
-          is_online: false,
-        });
+        };
+        socket.broadcast.emit('user:online_status', offlinePayload);
+        socket.broadcast.emit('host_status_change', offlinePayload);
       }
     }
 
-    // Check if disconnected socket was a host of an active live room
     for (const [roomId, room] of activeLiveRooms.entries()) {
       if (room.hostSocketId === socket.id) {
-        console.log(`[Socket] Host ${room.hostUserId} disconnected from room ${roomId}. Waiting 15s grace period...`);
         room.hostSocketId = null;
-
         if (roomDisconnectTimeouts.has(roomId)) {
           clearTimeout(roomDisconnectTimeouts.get(roomId));
         }
-
         const timer = setTimeout(() => {
-          console.log(`[Socket] Grace period expired for room ${roomId}. Host did not reconnect. Ending stream.`);
           handleEndLiveStream({ roomId, hostId: room.hostUserId, end_reason: 'host_offline' });
-        }, 15000); // 15 seconds grace period
-
+        }, 15000);
         roomDisconnectTimeouts.set(roomId, timer);
       } else if (room.viewers.has(socket.id)) {
         room.viewers.delete(socket.id);
@@ -1380,6 +1409,7 @@ io.on('connection', (socket) => {
 });
 
 const PORT = process.env.PORT || 3001;
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 [Jodii Club Unified Socket & WebRTC Server] running on http://0.0.0.0:${PORT}`);
+const HOST = process.env.HOST || '127.0.0.1';
+server.listen(PORT, HOST, () => {
+  console.log(`🚀 [Jodii Club Unified Socket & WebRTC Server] listening securely on http://${HOST}:${PORT}`);
 });
